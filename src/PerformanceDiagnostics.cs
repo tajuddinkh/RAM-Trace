@@ -10,6 +10,39 @@ using System.Threading;
 
 namespace RamLight
 {
+    internal static class DiagnosticIdentity
+    {
+        private static readonly System.Reflection.Assembly Assembly = System.Reflection.Assembly.GetExecutingAssembly();
+        internal static string Version { get { return Assembly.GetName().Version.ToString(3); } }
+        private static readonly Lazy<string> Hash = new Lazy<string>(delegate {
+            using(var sha=System.Security.Cryptography.SHA256.Create())
+            using(var stream=File.OpenRead(Assembly.Location)) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
+        });
+        internal static string Sha256 { get { return Hash.Value; } }
+        internal static string BuildId { get { return "V"+Version+"-"+Sha256; } }
+        internal static string SessionName(DateTimeOffset start) { return "RAM-Trace-V"+Version+"-"+start.ToString("yyyy-MM-dd-HH-mm-ss",CultureInfo.InvariantCulture); }
+        internal static string AvailableSessionPath(string root,DateTimeOffset start) {
+            string name=SessionName(start), path=Path.Combine(root,name);
+            while(Directory.Exists(path)||File.Exists(path)) path=Path.Combine(root,name+"-"+Guid.NewGuid().ToString("N"));
+            return path;
+        }
+        internal static string Describe(string sessionId,DateTimeOffset start)
+        {
+            string exe=Assembly.Location;
+            var file=FileVersionInfo.GetVersionInfo(exe);
+            var info=(System.Reflection.AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(Assembly,typeof(System.Reflection.AssemblyInformationalVersionAttribute));
+            return string.Join(Environment.NewLine,new[]{
+                "Product name: RAM Trace", "Application version: "+Version, "Assembly version: "+Assembly.GetName().Version,
+                "File version: "+file.FileVersion, "Informational version: "+(info==null?"Unavailable":info.InformationalVersion),
+                "Build ID: "+BuildId,"Executable filename: "+Path.GetFileName(exe),"Executable SHA-256: "+Sha256,
+                "Executable size: "+new FileInfo(exe).Length.ToString(CultureInfo.InvariantCulture),"Diagnostic format version: 2",
+                "Session ID: "+sessionId,"Session start local: "+start.ToString("o",CultureInfo.InvariantCulture),"Session start UTC: "+start.UtcDateTime.ToString("o",CultureInfo.InvariantCulture),
+                "Local UTC offset: "+start.Offset,"Operating system: "+Environment.OSVersion.VersionString,
+                "Process architecture: "+(Environment.Is64BitProcess?"64-bit":"32-bit"),"Runtime: "+Environment.Version+"; target .NET Framework 4.8"
+            })+Environment.NewLine;
+        }
+    }
+
     internal sealed class DiagnosticCycleSample
     {
         public DateTime TimestampUtc;
@@ -134,10 +167,34 @@ namespace RamLight
 
     internal sealed class PerformanceDiagnostics : IDisposable
     {
+        internal const bool DefaultEnabled = true;
         private const int MaxRetainedSessions = 10;
         private const long MaxSessionBytes = 30L * 1024L * 1024L;
+        private readonly long _sessionByteLimit;
+        internal PerformanceDiagnostics() : this(MaxSessionBytes) { }
+        internal PerformanceDiagnostics(long sessionByteLimit)
+        {
+            if(sessionByteLimit < SummaryReserveBytes+4096 || sessionByteLimit > MaxSessionBytes) throw new ArgumentOutOfRangeException("sessionByteLimit");
+            _sessionByteLimit=sessionByteLimit;
+        }
         private const int FlushIntervalMs = 5000;
         private const int FlushThresholdChars = 65536;
+        internal const int MaxPendingChars = 131072; // <= 384 KiB UTF-8 per batch; <= 256 KiB UTF-16 payload.
+        internal const int MaxQueuedBatches = 8;
+        internal const long SummaryReserveBytes = 256L * 1024L;
+        private long _droppedRecords, _droppedBatches;
+        private volatile string _writeFailure;
+        public bool StopRequired { get { return _sizeLimitReached || _writeFailure != null; } }
+        public string StopReason { get { return _writeFailure ?? (_sizeLimitReached ? "Session size limit reached" : "Diagnostics stopped"); } }
+        internal static bool FitsSession(long written,long next) { return FitsSession(written,next,MaxSessionBytes); }
+        private static bool FitsSession(long written,long next,long limit) { return written>=0 && next>=0 && written<=limit-SummaryReserveBytes && next<=limit-SummaryReserveBytes-written; }
+        internal static bool FitsBuffer(int current,int next) { return current>=0 && next>=0 && current<=MaxPendingChars && next<=MaxPendingChars-current; }
+        private int PendingChars { get { return _csvBuffer.Length+_eventBuffer.Length+_classificationAuditBuffer.Length; } }
+        private bool AppendBounded(StringBuilder target,string text,bool newline) {
+            int count=text.Length+(newline?Environment.NewLine.Length:0);
+            if(StopRequired || !FitsBuffer(PendingChars,count)) { Interlocked.Increment(ref _droppedRecords); if(!StopRequired) _writeFailure="Diagnostic pending buffer limit reached"; return false; }
+            if(newline) target.AppendLine(text); else target.Append(text); return true;
+        }
 
         private readonly object _sync = new object();
         private readonly Dictionary<string, TimingSeries> _timings = new Dictionary<string, TimingSeries>(StringComparer.OrdinalIgnoreCase);
@@ -164,7 +221,6 @@ namespace RamLight
         private long _recordsWritten;
         private long _recordsGenerated;
         private long _bufferedRecordCount;
-        private readonly List<WriteBatch> _failedBatches = new List<WriteBatch>();
         private long _lastWriteTicks;
         private long _formatTicks;
         private double _lastFormatMs;
@@ -200,43 +256,56 @@ namespace RamLight
         private long _totalLiveBreakdownMismatchCount;
         private double _maxUiDelayMs;
         private volatile bool _sizeLimitReached;
-        private bool _enabled;
+        private volatile bool _enabled;
+        private readonly object _queueLifecycle = new object();
+        private string _pendingStopReason;
+        private long _sessionGeneration;
+        public long SessionGeneration { get { return Interlocked.Read(ref _sessionGeneration); } }
         private bool _disposed;
 
         public bool IsEnabled { get { return _enabled; } }
         public string SessionDirectory { get { return _sessionDirectory ?? string.Empty; } }
-        public int QueueSize { get { return _writeQueue == null ? 0 : _writeQueue.Count; } }
+        public int QueueSize { get { lock (_queueLifecycle) return _writeQueue == null ? 0 : _writeQueue.Count; } }
         public long RecordsWritten { get { return Interlocked.Read(ref _recordsWritten); } }
         public double LastWriteMilliseconds { get { return TicksToMilliseconds(Interlocked.Read(ref _lastWriteTicks)); } }
 
-        public string StartSession(string dataDirectory)
+        public string StartSession(string dataDirectory, bool captureStartup = false)
         {
             if (_disposed) throw new ObjectDisposedException("PerformanceDiagnostics");
             if (_enabled) return _sessionDirectory;
+            if (_writerThread != null) {
+                if (_writerThread.IsAlive) throw new InvalidOperationException("Previous diagnostic writer is still closing. Retry when it has exited.");
+                CompleteStoppedSession(_pendingStopReason ?? "Previous diagnostic session closed");
+            }
 
             string diagnosticsRoot = Path.Combine(dataDirectory, "Diagnostics");
             Directory.CreateDirectory(diagnosticsRoot);
-            CleanupOldSessions(diagnosticsRoot);
-
-            string folderName = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture);
-            string candidate = Path.Combine(diagnosticsRoot, folderName);
-            int suffix = 1;
-            while (Directory.Exists(candidate))
-            {
-                candidate = Path.Combine(diagnosticsRoot, folderName + "_" + suffix.ToString("00", CultureInfo.InvariantCulture));
-                suffix++;
-            }
-
+            if(captureStartup) StartupPerformance.Mark("Diagnostic retention started");
+            string[] removed=CleanupOldSessions(diagnosticsRoot);
+            if(captureStartup) StartupPerformance.Mark("Diagnostic retention completed");
+            DateTimeOffset started=DateTimeOffset.Now;
+            // The application single-instance mutex serialises normal session creation.
+            string candidate=DiagnosticIdentity.AvailableSessionPath(diagnosticsRoot,started);
             Directory.CreateDirectory(candidate);
+            string marker="Diagnostic session opened; no final summary yet.";
+            using(var f=new FileStream(Path.Combine(candidate,"Session-Open.txt"),FileMode.CreateNew,FileAccess.Write,FileShare.Read)) {
+                byte[] bytes=Encoding.UTF8.GetBytes(marker); f.Write(bytes,0,bytes.Length);
+            }
+            if(captureStartup) StartupPerformance.Mark("Diagnostic build identity started");
+            string identity=DiagnosticIdentity.Describe(Path.GetFileName(candidate),started);
+            if(captureStartup) StartupPerformance.Mark("Diagnostic build identity completed");
+            using(var f=new FileStream(Path.Combine(candidate,"Build-Identity.txt"),FileMode.CreateNew,FileAccess.Write,FileShare.Read)) {
+                byte[] bytes=Encoding.UTF8.GetBytes(identity); f.Write(bytes,0,bytes.Length);
+            }
             _sessionDirectory = candidate;
             _performancePath = Path.Combine(candidate, "Performance.csv");
             _eventsPath = Path.Combine(candidate, "Events.log");
             _classificationAuditPath = Path.Combine(candidate, "ClassificationAudit.csv");
             _summaryPath = Path.Combine(candidate, "Summary.txt");
-            _sessionStartUtc = DateTime.UtcNow;
+            _sessionStartUtc = started.UtcDateTime;
             _sessionClock = Stopwatch.StartNew();
             _lastFlushUtc = _sessionStartUtc;
-            _bytesWritten = 0;
+            _bytesWritten = Encoding.UTF8.GetByteCount(identity)+Encoding.UTF8.GetByteCount(marker);
             _recordsWritten = 0;
             _recordsGenerated = 0;
             _bufferedRecordCount = 0;
@@ -259,7 +328,7 @@ namespace RamLight
             _processBreakdownMismatchCount = 0;
             _totalLiveBreakdownMismatchCount = 0;
             _maxUiDelayMs = 0;
-            _sizeLimitReached = false;
+            _sizeLimitReached = false; _writeFailure=null; _droppedRecords=0; _droppedBatches=0;
             _gc0Start = GC.CollectionCount(0);
             _gc1Start = GC.CollectionCount(1);
             _gc2Start = GC.CollectionCount(2);
@@ -270,7 +339,6 @@ namespace RamLight
                 _workingSetMb.Clear();
                 _privateMb.Clear();
                 _cpuPercent.Clear();
-                _failedBatches.Clear();
                 _threadCounts.Clear();
                 _handleCounts.Clear();
                 _csvBuffer.Clear();
@@ -280,16 +348,21 @@ namespace RamLight
                 _classificationAuditBuffer.AppendLine(GetClassificationAuditHeader());
             }
 
-            _writeQueue = new BlockingCollection<WriteBatch>(64);
+            _writeQueue = new BlockingCollection<WriteBatch>(MaxQueuedBatches);
             _writerThread = new Thread(WriterLoop);
             _writerThread.IsBackground = true;
             _writerThread.Name = "RAM Trace diagnostics writer";
+            Interlocked.Increment(ref _sessionGeneration);
             _enabled = true;
             _writerThread.Start();
+            if(captureStartup) StartupPerformance.Mark("Diagnostic writer started");
 
-            LogEvent("Diagnostics enabled", "New diagnostic session started.", 0);
-            foreach (StartupMarker marker in StartupPerformance.Snapshot())
-                LogEvent("Startup", marker.Name, marker.ElapsedMs);
+            LogEvent("Diagnostics enabled", "New diagnostic session started. Version=" + System.Reflection.Assembly.GetExecutingAssembly().GetName().Version, 0);
+            LogEvent("Clock context", "UTC="+DateTime.UtcNow.ToString("o")+"; local offset="+DateTimeOffset.Now.Offset+"; offset-bearing local timestamps in all CSV and event files",0);
+            LogEvent("Executable identity", "SHA256="+DiagnosticIdentity.Sha256+"; Build ID="+DiagnosticIdentity.BuildId,0);
+            foreach(string deleted in removed) LogEvent("Diagnostic retention","Removed recognised session "+deleted,0);
+            foreach (StartupMarker startupMarker in StartupPerformance.Snapshot())
+                LogEvent("Startup", startupMarker.Name, startupMarker.ElapsedMs);
             TryQueueFlush(true);
             return _sessionDirectory;
         }
@@ -303,28 +376,43 @@ namespace RamLight
             LogEvent("Diagnostics disabled", reason, 0);
             TryQueueFlush(true);
 
-            _enabled = false;
-            BlockingCollection<WriteBatch> queue = _writeQueue;
-            if (queue != null)
+            lock (_queueLifecycle)
             {
-                queue.CompleteAdding();
-                Thread writer = _writerThread;
-                if (writer != null && writer.IsAlive) writer.Join(10000);
+                _enabled = false;
+                _pendingStopReason = reason;
+                if (_writeQueue != null) _writeQueue.CompleteAdding();
             }
+            Thread writer = _writerThread;
+            if (writer != null && writer.IsAlive && !writer.Join(10000))
+            {
+                // Never drain or dispose concurrently with an active writer. A later
+                // restart can finalise this session after the writer has actually exited.
+                _writeFailure="Diagnostic writer closure timed out";
+                try { File.WriteAllText(Path.Combine(_sessionDirectory,"Closure-Pending.txt"), "Writer did not exit within ten seconds. Summary is pending; do not treat this session as complete."); } catch { }
+                return;
+            }
+            CompleteStoppedSession(reason);
+        }
 
-            // Recover anything the asynchronous writer could not finish. This also
-            // drains any last in-memory buffer so Summary.txt is written only after
-            // every final Performance.csv record has had a synchronous write attempt.
-            FlushRemainingSynchronously();
-            ReconcilePerformanceRecordCount();
-            WriteSummary(reason);
-            _writeQueue = null;
-            _writerThread = null;
+        private void CompleteStoppedSession(string reason)
+        {
+            lock (_queueLifecycle)
+            {
+                FlushRemainingSynchronously();
+                ReconcilePerformanceRecordCount();
+                bool summaryWritten=WriteSummary(reason);
+                if (_writeQueue != null) _writeQueue.Dispose();
+                _writeQueue = null; _writerThread = null; _pendingStopReason = null;
+                try {
+                    if(summaryWritten) File.Delete(Path.Combine(_sessionDirectory,"Session-Open.txt"));
+                    File.Delete(Path.Combine(_sessionDirectory,"Closure-Pending.txt"));
+                } catch(Exception ex) { _writeFailure="Diagnostic closure marker cleanup failed: "+ex.GetType().Name; }
+            }
         }
 
         public void RecordCycle(DiagnosticCycleSample sample)
         {
-            if (!_enabled || sample == null || _sizeLimitReached) return;
+            if (!_enabled || sample == null || StopRequired) return;
             Stopwatch generation = Stopwatch.StartNew();
 
             sample.DiagnosticLoggingWriteMs = LastWriteMilliseconds;
@@ -400,9 +488,8 @@ namespace RamLight
 
             lock (_sync)
             {
-                _csvBuffer.AppendLine(line);
-                _bufferedRecordCount++;
                 _recordsGenerated++;
+                if (_enabled && AppendBounded(_csvBuffer,line,true)) _bufferedRecordCount++;
             }
 
             generation.Stop();
@@ -415,12 +502,13 @@ namespace RamLight
 
         public void RecordClassificationAudit(IEnumerable<ClassificationAuditRecord> records)
         {
-            if (!_enabled || records == null || _sizeLimitReached) return;
-            StringBuilder batch = new StringBuilder();
+            if (!_enabled || records == null || StopRequired) return;
             foreach (ClassificationAuditRecord record in records)
             {
                 if (record == null) continue;
-                batch.Append(Csv(record.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture))); batch.Append(',');
+                if (StopRequired) break;
+                StringBuilder batch = new StringBuilder();
+                batch.Append(Csv(record.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff zzz", CultureInfo.InvariantCulture))); batch.Append(',');
                 batch.Append(Csv(record.StableGroupKey)); batch.Append(',');
                 batch.Append(Csv(record.FamiliarName)); batch.Append(',');
                 batch.Append(Csv(record.TechnicalName)); batch.Append(',');
@@ -435,10 +523,9 @@ namespace RamLight
                 batch.Append(Csv(record.ClassificationRule)); batch.Append(',');
                 batch.Append(Csv(record.Evidence));
                 batch.AppendLine();
+                lock (_sync) { if (!_enabled || !AppendBounded(_classificationAuditBuffer,batch.ToString(),false)) break; }
+                TryQueueFlush(false);
             }
-            if (batch.Length == 0) return;
-            lock (_sync) _classificationAuditBuffer.Append(batch.ToString());
-            TryQueueFlush(false);
         }
 
         public void RecordUiHeartbeat(double expectedMs, double actualMs, double delayMs)
@@ -509,20 +596,26 @@ namespace RamLight
 
         private void AppendEvent(string level, string eventName, string message, double elapsedMs)
         {
-            if (_sizeLimitReached) return;
+            if (StopRequired) return;
             string safe = (message ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
-            string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
+            string line = DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss.fff zzz", CultureInfo.InvariantCulture)
                 + " [" + level + "] " + (eventName ?? "Event")
                 + (elapsedMs > 0 ? " | " + F(elapsedMs) + " ms" : string.Empty)
                 + (safe.Length > 0 ? " | " + safe : string.Empty);
             lock (_sync)
             {
-                _eventBuffer.AppendLine(line);
+                if (!_enabled) return;
+                AppendBounded(_eventBuffer,line,true);
             }
             TryQueueFlush(false);
         }
 
         private void TryQueueFlush(bool force)
+        {
+            lock (_queueLifecycle) { TryQueueFlushLocked(force); }
+        }
+
+        private void TryQueueFlushLocked(bool force)
         {
             if (!_enabled && !force) return;
             if (_writeQueue == null || _writeQueue.IsAddingCompleted) return;
@@ -550,130 +643,59 @@ namespace RamLight
             WriteBatch batch = new WriteBatch { Csv = csv, Events = events, Audit = audit, RecordCount = recordCount };
             if (!_writeQueue.TryAdd(batch))
             {
-                lock (_sync)
-                {
-                    if (!string.IsNullOrEmpty(csv)) _csvBuffer.Insert(0, csv);
-                    if (!string.IsNullOrEmpty(events)) _eventBuffer.Insert(0, events);
-                    if (!string.IsNullOrEmpty(audit)) _classificationAuditBuffer.Insert(0, audit);
-                    _bufferedRecordCount += recordCount;
-                }
+                // Do not reinsert into a growing buffer on a saturated queue.
+                DropBatch(batch); _writeFailure="Diagnostic writer queue saturated";
             }
         }
 
+        private void DropBatch(WriteBatch batch) {
+            Interlocked.Increment(ref _droppedBatches);
+            if(!batch.CsvWritten) Interlocked.Add(ref _droppedRecords,batch.RecordCount);
+        }
         private void WriterLoop()
         {
-            try
-            {
-                foreach (WriteBatch batch in _writeQueue.GetConsumingEnumerable())
-                {
-                    if (!WriteBatchToDisk(batch, 3))
-                    {
-                        lock (_sync) _failedBatches.Add(batch);
-                    }
+            try {
+                foreach (WriteBatch batch in _writeQueue.GetConsumingEnumerable()) {
+                    if (!WriteBatchToDisk(batch,3)) DropBatch(batch);
                 }
-            }
-            catch
-            {
-                // The final synchronous drain in StopSession retries any batches that
-                // remain queued. Diagnostics must never destabilise RAM Trace.
-            }
+            } catch(Exception ex) { _writeFailure="Diagnostic writer stopped: "+ex.GetType().Name; }
         }
-
-        private bool WriteBatchToDisk(WriteBatch batch, int attempts)
+        private bool WriteBatchToDisk(WriteBatch batch,int attempts)
         {
-            if (batch == null) return true;
-            if (attempts < 1) attempts = 1;
-
-            for (int attempt = 0; attempt < attempts; attempt++)
-            {
-                Stopwatch sw = Stopwatch.StartNew();
-                long bytes = 0;
-                try
-                {
-                    if (!batch.CsvWritten && !string.IsNullOrEmpty(batch.Csv))
-                    {
-                        File.AppendAllText(_performancePath, batch.Csv, new UTF8Encoding(false));
-                        batch.CsvWritten = true;
-                        bytes += Encoding.UTF8.GetByteCount(batch.Csv);
-                        if (batch.RecordCount > 0) Interlocked.Add(ref _recordsWritten, batch.RecordCount);
-                    }
-                    if (!batch.EventsWritten && !string.IsNullOrEmpty(batch.Events))
-                    {
-                        File.AppendAllText(_eventsPath, batch.Events, new UTF8Encoding(false));
-                        batch.EventsWritten = true;
-                        bytes += Encoding.UTF8.GetByteCount(batch.Events);
-                    }
-                    if (!batch.AuditWritten && !string.IsNullOrEmpty(batch.Audit))
-                    {
-                        File.AppendAllText(_classificationAuditPath, batch.Audit, new UTF8Encoding(false));
-                        batch.AuditWritten = true;
-                        bytes += Encoding.UTF8.GetByteCount(batch.Audit);
-                    }
-                }
-                catch
-                {
-                    // Retry the unwritten side of the batch. Already-written CSV is
-                    // flagged so it cannot be duplicated when only Events.log failed.
-                }
-                finally
-                {
-                    sw.Stop();
-                    Interlocked.Exchange(ref _lastWriteTicks, sw.ElapsedTicks);
-                    AddTiming("Diagnostic logging overhead", sw.Elapsed.TotalMilliseconds);
-                    if (bytes > 0)
-                    {
-                        Interlocked.Increment(ref _flushCount);
-                        long total = Interlocked.Add(ref _bytesWritten, bytes);
-                        if (total >= MaxSessionBytes) _sizeLimitReached = true;
-                    }
-                }
-
-                bool csvDone = batch.CsvWritten || string.IsNullOrEmpty(batch.Csv);
-                bool eventsDone = batch.EventsWritten || string.IsNullOrEmpty(batch.Events);
-                bool auditDone = batch.AuditWritten || string.IsNullOrEmpty(batch.Audit);
-                if (csvDone && eventsDone && auditDone) return true;
-                Thread.Sleep(50 * (attempt + 1));
-            }
-            return (batch.CsvWritten || string.IsNullOrEmpty(batch.Csv))
-                && (batch.EventsWritten || string.IsNullOrEmpty(batch.Events))
-                && (batch.AuditWritten || string.IsNullOrEmpty(batch.Audit));
+            if(batch==null) return true;
+            if(StopRequired) return false;
+            long bytes=(long)Encoding.UTF8.GetByteCount(batch.Csv??"")+Encoding.UTF8.GetByteCount(batch.Events??"")+Encoding.UTF8.GetByteCount(batch.Audit??"");
+            if(!FitsSession(Interlocked.Read(ref _bytesWritten),bytes,_sessionByteLimit)) { _sizeLimitReached=true; return false; }
+            Stopwatch sw=Stopwatch.StartNew();
+            try {
+                if(!string.IsNullOrEmpty(batch.Csv)) { AppendFile(_performancePath,batch.Csv,attempts); batch.CsvWritten=true; Interlocked.Add(ref _recordsWritten,batch.RecordCount); }
+                if(!string.IsNullOrEmpty(batch.Events)) { AppendFile(_eventsPath,batch.Events,attempts); }
+                if(!string.IsNullOrEmpty(batch.Audit)) { AppendFile(_classificationAuditPath,batch.Audit,attempts); }
+                Interlocked.Increment(ref _flushCount); return true;
+            } catch(Exception ex) { _writeFailure="Diagnostic write failed: "+ex.GetType().Name; return false; }
+            finally { sw.Stop(); Interlocked.Exchange(ref _lastWriteTicks,sw.ElapsedTicks); AddTiming("Diagnostic logging overhead",sw.Elapsed.TotalMilliseconds); }
         }
-
+        private void AppendFile(string path,string value,int attempts) {
+            byte[] data=Encoding.UTF8.GetBytes(value); FileStream file=null;
+            // Retry only opening a file, never an uncertain partial append.
+            for(int n=0;n<attempts;n++) {
+                try { file=new FileStream(path,FileMode.Append,FileAccess.Write,FileShare.Read); break; }
+                catch(IOException) { if(n+1==attempts) throw; Thread.Sleep(50*(n+1)); }
+            }
+            if(file==null) throw new IOException("Diagnostic stream unavailable");
+            using(file) { file.Write(data,0,data.Length); file.Flush(); }
+            Interlocked.Add(ref _bytesWritten,data.Length);
+        }
         private void FlushRemainingSynchronously()
         {
-            List<WriteBatch> pending = new List<WriteBatch>();
-            lock (_sync)
-            {
-                if (_failedBatches.Count > 0)
-                {
-                    pending.AddRange(_failedBatches);
-                    _failedBatches.Clear();
-                }
-                if (_csvBuffer.Length > 0 || _eventBuffer.Length > 0 || _classificationAuditBuffer.Length > 0)
-                {
-                    pending.Add(new WriteBatch
-                    {
-                        Csv = _csvBuffer.ToString(),
-                        Events = _eventBuffer.ToString(),
-                        Audit = _classificationAuditBuffer.ToString(),
-                        RecordCount = _bufferedRecordCount
-                    });
-                    _csvBuffer.Clear();
-                    _eventBuffer.Clear();
-                    _classificationAuditBuffer.Clear();
-                    _bufferedRecordCount = 0;
-                }
+            BlockingCollection<WriteBatch> queue=_writeQueue;
+            if(queue!=null) { WriteBatch pending; while(queue.TryTake(out pending)) if(!WriteBatchToDisk(pending,3)) DropBatch(pending); }
+            WriteBatch last;
+            lock(_sync) {
+                last=new WriteBatch { Csv=_csvBuffer.ToString(),Events=_eventBuffer.ToString(),Audit=_classificationAuditBuffer.ToString(),RecordCount=_bufferedRecordCount };
+                _csvBuffer.Clear(); _eventBuffer.Clear(); _classificationAuditBuffer.Clear(); _bufferedRecordCount=0;
             }
-
-            BlockingCollection<WriteBatch> queue = _writeQueue;
-            if (queue != null)
-            {
-                WriteBatch batch;
-                while (queue.TryTake(out batch)) pending.Add(batch);
-            }
-
-            foreach (WriteBatch batch in pending)
-                WriteBatchToDisk(batch, 5);
+            if(last.Csv.Length+last.Events.Length+last.Audit.Length>0 && !WriteBatchToDisk(last,3)) DropBatch(last);
         }
 
         private void ReconcilePerformanceRecordCount()
@@ -693,7 +715,7 @@ namespace RamLight
             catch { }
         }
 
-        private void WriteSummary(string reason)
+        private bool WriteSummary(string reason)
         {
             try
             {
@@ -701,10 +723,16 @@ namespace RamLight
                 TimeSpan duration = _sessionClock == null ? TimeSpan.Zero : _sessionClock.Elapsed;
                 sb.AppendLine("RAM Trace Performance Diagnostics Summary");
                 sb.AppendLine("========================================");
-                sb.AppendLine("Session folder: " + _sessionDirectory);
+                sb.AppendLine("Session folder: " + Path.GetFileName(_sessionDirectory));
+                sb.AppendLine("Build ID: " + DiagnosticIdentity.BuildId);
+                sb.AppendLine("Executable SHA-256: " + DiagnosticIdentity.Sha256);
+                sb.AppendLine("Diagnostic format version: 2");
                 sb.AppendLine("Started UTC: " + _sessionStartUtc.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
                 sb.AppendLine("Session duration: " + duration.ToString());
-                sb.AppendLine("Stop reason: " + reason);
+                sb.AppendLine("Stop reason: " + (StopRequired?StopReason:reason));
+                sb.AppendLine("Recording integrity: " + (_writeFailure!=null?"INCOMPLETE (write/buffer failure)":_sizeLimitReached?"LIMIT REACHED (final batch omitted)":"Normal closure"));
+                sb.AppendLine("Dropped records (performance or pending append): "+Interlocked.Read(ref _droppedRecords));
+                sb.AppendLine("Dropped batches (may include events and classifications): "+Interlocked.Read(ref _droppedBatches));
                 sb.AppendLine("Diagnostics are local only. No telemetry or network upload is performed.");
                 sb.AppendLine();
 
@@ -714,7 +742,7 @@ namespace RamLight
                     sb.AppendLine(marker.Name + ": " + F(marker.ElapsedMs) + " ms");
                 sb.AppendLine();
 
-                sb.AppendLine("Timing statistics (milliseconds)");
+                sb.AppendLine("Timing statistics (milliseconds; first 16,384 observations per series, full records in Performance.csv)");
                 sb.AppendLine("--------------------------------");
                 string[] required = new string[]
                 {
@@ -769,7 +797,7 @@ namespace RamLight
                 sb.AppendLine("Memory breakdown reconciliation mismatches: " + Interlocked.Read(ref _memoryBreakdownMismatchCount).ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("Process breakdown reconciliation mismatches: " + Interlocked.Read(ref _processBreakdownMismatchCount).ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("Total LIVE breakdown reconciliation mismatches: " + Interlocked.Read(ref _totalLiveBreakdownMismatchCount).ToString(CultureInfo.InvariantCulture));
-                sb.AppendLine("Classification audit: " + _classificationAuditPath);
+                sb.AppendLine("Classification audit: " + Path.GetFileName(_classificationAuditPath));
                 sb.AppendLine("Slow-operation warnings: " + Interlocked.Read(ref _warningCount).ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("Exceptions logged: " + Interlocked.Read(ref _exceptionCount).ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine();
@@ -785,11 +813,20 @@ namespace RamLight
                 sb.AppendLine("Last batch-write time: " + F(LastWriteMilliseconds) + " ms");
                 sb.AppendLine("Session size limit reached: " + (_sizeLimitReached ? "Yes" : "No"));
 
-                File.WriteAllText(_summaryPath, sb.ToString(), new UTF8Encoding(false));
+                string summary=sb.ToString();
+                if(Encoding.UTF8.GetByteCount(summary)>SummaryReserveBytes-1024) summary="RAM Trace Performance Diagnostics Summary\r\nBuild ID: "+DiagnosticIdentity.BuildId+"\r\nExecutable SHA-256: "+DiagnosticIdentity.Sha256+"\r\nSession summary exceeded reserve. Stop reason: "+(StopRequired?StopReason:reason)+"; records written: "+RecordsWritten;
+                string pending=Path.Combine(_sessionDirectory,"Summary-Writing.tmp");
+                File.WriteAllText(pending,summary,new UTF8Encoding(false));
+                File.Move(pending,_summaryPath);
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
-                // Summary generation must not affect normal application shutdown.
+                // Summary generation must not affect normal application shutdown, but
+                // leave an explicit error marker when the directory remains writable.
+                _writeFailure="Diagnostic summary failed: "+ex.GetType().Name;
+                try { File.WriteAllText(Path.Combine(_sessionDirectory,"Summary-Error.txt"),ex.GetType().Name); } catch { }
+                return false;
             }
         }
 
@@ -845,7 +882,7 @@ namespace RamLight
 
         private static void AddBounded(List<double> list, double value)
         {
-            if (list.Count < 100000) list.Add(value);
+            if (list.Count < 16384) list.Add(value);
         }
 
         private static string GetCsvHeader()
@@ -872,7 +909,7 @@ namespace RamLight
         {
             string[] values = new string[]
             {
-                Csv(s.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)),
+                Csv(s.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff zzz", CultureInfo.InvariantCulture)),
                 F(s.ApplicationUptimeSeconds), s.ExpectedSamplingIntervalMs.ToString(CultureInfo.InvariantCulture), F(s.ActualSamplingIntervalMs), F(s.TimerDriftMs),
                 F(s.MainRefreshCycleMs), F(s.BackgroundProcessScanMs), F(s.UiMarshalDelayMs), F(s.SnapshotUiApplyMs), F(s.TotalRamSamplingMs), F(s.ProcessEnumerationMs), F(s.ProcessMemoryCollectionMs), F(s.ProcessGroupingMs),
                 F(s.ServiceMappingMs), F(s.ServiceDiscoveryMs), F(s.MetadataLookupMs), s.MetadataCacheHits.ToString(CultureInfo.InvariantCulture), s.MetadataCacheMisses.ToString(CultureInfo.InvariantCulture),
@@ -925,25 +962,76 @@ namespace RamLight
             return ticks * 1000.0 / Stopwatch.Frequency;
         }
 
-        private static void CleanupOldSessions(string diagnosticsRoot)
+        private static string[] CleanupOldSessions(string diagnosticsRoot)
         {
-            try
-            {
-                DirectoryInfo root = new DirectoryInfo(diagnosticsRoot);
-                DirectoryInfo[] dirs = root.GetDirectories().OrderByDescending(x => x.CreationTimeUtc).ToArray();
-                for (int i = MaxRetainedSessions - 1; i < dirs.Length; i++)
-                {
-                    try { dirs[i].Delete(true); }
-                    catch { }
-                }
+            DirectoryInfo root=new DirectoryInfo(diagnosticsRoot);
+            if((root.Attributes&FileAttributes.ReparsePoint)!=0) throw new IOException("Diagnostic root must not be a reparse point");
+            DirectoryInfo[] dirs=root.GetDirectories().Where(IsOwnedSession).OrderByDescending(x=>x.CreationTimeUtc).ToArray();
+            List<string> removed=new List<string>();
+            for(int i=MaxRetainedSessions-1;i<dirs.Length;i++) {
+                if(!IsOwnedSession(dirs[i])) throw new IOException("Diagnostic retention could not safely remove a session");
+                FileInfo[] expiredFiles=dirs[i].GetFiles();
+                if(expiredFiles.Any(x=>(x.Attributes&FileAttributes.ReadOnly)!=0)) throw new IOException("Diagnostic retention blocked by read-only evidence: "+dirs[i].Name);
+                foreach(FileInfo file in expiredFiles) file.Delete(); dirs[i].Delete(false); removed.Add(dirs[i].Name);
             }
-            catch { }
+            return removed.ToArray();
         }
-
+        private static bool StartsWithLine(string path,string prefix) {
+            if(!File.Exists(path)) return false;
+            try { using(var reader=new StreamReader(path,Encoding.UTF8)) {
+                char[] chars=new char[prefix.Length]; int count=reader.ReadBlock(chars,0,chars.Length);
+                return count==chars.Length && string.Equals(new string(chars),prefix,StringComparison.Ordinal);
+            }} catch(IOException) { return false; } catch(UnauthorizedAccessException) { return false; }
+        }
+        internal static bool IsOwnedSession(DirectoryInfo dir) {
+            if((dir.Attributes&FileAttributes.ReparsePoint)!=0 || dir.GetDirectories().Length!=0) return false;
+            bool legacy=System.Text.RegularExpressions.Regex.IsMatch(dir.Name,@"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(_\d+)?$");
+            bool versioned=System.Text.RegularExpressions.Regex.IsMatch(dir.Name,@"^RAM-Trace-V\d+\.\d+\.\d+-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}(-[0-9a-f]{32})?$");
+            if(!legacy&&!versioned) return false;
+            string datePart=legacy?dir.Name.Substring(0,19):dir.Name.Substring(dir.Name.IndexOf('-',"RAM-Trace-V".Length)+1,19);
+            DateTime parsedDate;
+            if(!DateTime.TryParseExact(datePart,legacy?"yyyy-MM-dd_HH-mm-ss":"yyyy-MM-dd-HH-mm-ss",CultureInfo.InvariantCulture,DateTimeStyles.None,out parsedDate)) return false;
+            string[] allowed={"Performance.csv","Events.log","ClassificationAudit.csv","Summary.txt","Summary-Error.txt","Closure-Pending.txt","Session-Open.txt","Build-Identity.txt","Summary-Writing.tmp"};
+            FileInfo[] files=dir.GetFiles();
+            if(files.Length==0 || !files.All(x=>allowed.Contains(x.Name) && (x.Attributes&FileAttributes.ReparsePoint)==0)) return false;
+            // New identity or a known legacy RAM Trace file signature. Do not infer ownership from names alone.
+            string identityPath=Path.Combine(dir.FullName,"Build-Identity.txt");
+            if (versioned && File.Exists(identityPath)) return HasValidIdentity(identityPath,dir.Name);
+            return StartsWithLine(identityPath,"Product name: RAM Trace"+Environment.NewLine)
+                || StartsWithLine(Path.Combine(dir.FullName,"Performance.csv"),"Timestamp,ApplicationUptimeSeconds,ExpectedSamplingIntervalMs,ActualSamplingIntervalMs,TimerDriftMs,MainRefreshCycleMs,")
+                || StartsWithLine(Path.Combine(dir.FullName,"Summary.txt"),"RAM Trace Performance Diagnostics Summary")
+                || StartsWithLine(Path.Combine(dir.FullName,"Session-Open.txt"),"Diagnostic session opened; no final summary yet.");
+        }
+        private static bool HasValidIdentity(string path,string folderName)
+        {
+            try {
+                // Bound identity reads even if an unexpected file has the recognised name.
+                if(new FileInfo(path).Length>16384) return false;
+                string[] lines=File.ReadAllLines(path,Encoding.UTF8);
+                string version=IdentityValue(lines,"Application version: ");
+                string digest=IdentityValue(lines,"Executable SHA-256: ");
+                return lines.Length>0 && lines[0]=="Product name: RAM Trace"
+                    && System.Text.RegularExpressions.Regex.IsMatch(version,@"^\d+\.\d+\.\d+$")
+                    && folderName.StartsWith("RAM-Trace-V"+version+"-",StringComparison.Ordinal)
+                    && System.Text.RegularExpressions.Regex.IsMatch(digest,@"^[0-9A-Fa-f]{64}$")
+                    && IdentityValue(lines,"Build ID: ")=="V"+version+"-"+digest
+                    && IdentityValue(lines,"Session ID: ")==folderName;
+            } catch(IOException) { return false; } catch(UnauthorizedAccessException) { return false; }
+        }
+        private static string IdentityValue(string[] lines,string prefix)
+        {
+            string result=null;
+            foreach(string line in lines) if(line.StartsWith(prefix,StringComparison.Ordinal)) {
+                if(result!=null) return "";
+                result=line.Substring(prefix.Length);
+            }
+            return result??"";
+        }
         public void Dispose()
         {
             if (_disposed) return;
             if (_enabled) StopSession("Application shutdown");
+            else if (_writerThread != null && !_writerThread.IsAlive) CompleteStoppedSession(_pendingStopReason ?? "Application shutdown");
             _disposed = true;
         }
 
@@ -954,8 +1042,7 @@ namespace RamLight
             public string Audit;
             public long RecordCount;
             public bool CsvWritten;
-            public bool EventsWritten;
-            public bool AuditWritten;
+            
         }
     }
 
@@ -965,7 +1052,7 @@ namespace RamLight
 
         public void Add(double value)
         {
-            if (_values.Count < 100000) _values.Add(value);
+            if (_values.Count < 16384) _values.Add(value);
         }
 
         public TimingSnapshot Snapshot()

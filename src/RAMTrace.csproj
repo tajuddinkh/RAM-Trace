@@ -32,10 +32,15 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="RAMTrace.cs" />
+    <Compile Include="OceanTheme.cs" />
+    <Compile Include="ProcessIdentityCache.cs" />
+    <Compile Include="MeasurementIntegrity.cs" />
+    <Compile Include="StateIntegrity.cs" />
     <Compile Include="PerformanceDiagnostics.cs" />
     <Compile Include="ProcessGuideContent.cs" />
     <Compile Include="ProcessClassification.cs" />
     <None Include="app.config" />
+    <None Include="Sync-Guide-Glossary.ps1" />
     <None Include="app.manifest" />
     <None Include="RAM-Trace.ico" />
     <None Include="RAM_Trace_Process_Glossary.txt">

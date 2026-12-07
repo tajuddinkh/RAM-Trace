@@ -95,7 +95,8 @@ namespace RamLight
                 group.Services ?? string.Empty,
                 group.Company ?? string.Empty,
                 group.BelongsTo ?? string.Empty,
-                group.Name ?? string.Empty
+                group.Name ?? string.Empty,
+                group.IdentityVerified.ToString(), group.IdentityEvaluated.ToString(), group.KernelIdentity.ToString(), group.ExecutablePath ?? string.Empty
             });
 
             CacheEntry existing;
@@ -140,7 +141,7 @@ namespace RamLight
         private static readonly HashSet<string> KnownThirdParty = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "brave", "crosvm", "Dropbox", "ShareX", "Discord", "steam", "steamwebhelper", "GoogleDriveFS",
-            "AdobeIPCBroker", "AcroCEF", "Acrobat", "RAM-Trace", "RamLight", "mc-fw-host", "mc-web-view", "mc-neo-host",
+            "AdobeIPCBroker", "AcroCEF", "Acrobat", "RAM-Trace", "RAM-Trace-V2.0.2", "RAM-Trace-V2.0.3", "RAM-Trace-V2.0.4", "RamLight", "mc-fw-host", "mc-web-view", "mc-neo-host",
             "TeamViewer", "TeamViewer_Service", "WhatsApp", "WhatsApp.Root", "GooglePlayGamesServices"
         };
 
@@ -158,6 +159,24 @@ namespace RamLight
             string company = group.Company ?? string.Empty;
             string product = group.BelongsTo ?? string.Empty;
             string type = group.Type ?? string.Empty;
+
+            // Do not promote a familiar basename over contrary metadata.
+            // File company/product fields are advisory metadata, not a signature.
+            if (group.IdentityEvaluated)
+            {
+                if (group.KernelIdentity) return Result(ProcessOwnershipCategory.WindowsSystem, "Kernel process ID", "Reserved Windows kernel process identity.");
+                if (!group.IdentityVerified) return Result(ProcessOwnershipCategory.Unclassified, "Unverified executable identity", "Path or process creation time is unavailable.");
+                if (HasThirdPartyPublisher(company))
+                    return Result(ProcessOwnershipCategory.ThirdParty, "Non-Microsoft company metadata", "Company metadata takes precedence over a familiar executable name; not signature verified.");
+                bool windowsPath = IsWindowsPath(group.ExecutablePath);
+                if (WindowsCore.Contains(technical) && windowsPath && (string.IsNullOrWhiteSpace(company) || IsMicrosoft(company)))
+                    return Result(ProcessOwnershipCategory.WindowsSystem, "Windows path and known core name", "Executable location and known name agree; not signature verified.");
+                if (IsMicrosoft(company))
+                    return IsWindowsProduct(product, "") && windowsPath
+                        ? Result(ProcessOwnershipCategory.WindowsSystem, "Windows path and product metadata", "Location and metadata agree.")
+                        : Result(ProcessOwnershipCategory.MicrosoftApplication, "Microsoft company metadata", "Company metadata, not signature verified.");
+                return Result(ProcessOwnershipCategory.Unclassified, "Insufficient ownership evidence", "Executable name alone is not sufficient to establish ownership.");
+            }
 
             // 1. Explicit known Windows core/system mapping. This intentionally
             // includes vmmem because RAM Trace defines ownership by the Windows
@@ -213,6 +232,13 @@ namespace RamLight
         private static ProcessClassificationResult Result(ProcessOwnershipCategory category, string rule, string evidence)
         {
             return new ProcessClassificationResult { Category = category, Rule = rule, Evidence = evidence };
+        }
+
+        private static bool IsWindowsPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            return !string.IsNullOrEmpty(windows) && path.StartsWith(windows.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsMicrosoft(string value)
@@ -272,7 +298,7 @@ namespace RamLight
             ulong windowsKernel,
             ulong windowsSystemShared,
             ulong accountingLive,
-            ProcessClassificationCache cache)
+            ProcessClassificationCache cache, bool collectAudit = true)
         {
             MemoryBreakdownSnapshot result = new MemoryBreakdownSnapshot();
             result.ProcessPrivateTotalBytes = processPrivateTotal;
@@ -290,7 +316,7 @@ namespace RamLight
                     ? ProcessClassifier.ClassifyDetailed(group)
                     : cache.ClassifyDetailed(group);
 
-                result.ClassificationAudit.Add(new ClassificationAuditRecord
+                if (collectAudit) result.ClassificationAudit.Add(new ClassificationAuditRecord
                 {
                     TimestampUtc = auditTimestamp,
                     StableGroupKey = group.Key ?? string.Empty,
@@ -314,22 +340,19 @@ namespace RamLight
                 // into accounting and therefore cannot change accepted accounting semantics.
                 if (group.AccountingInstanceCount <= 0) continue;
                 MemoryCategoryBreakdown target = Select(result, classification.Category);
-                target.PrivateBytes += group.AccountingPrivateBytes;
+                target.PrivateBytes = MeasurementIntegrity.Add(target.PrivateBytes, group.AccountingPrivateBytes);
                 target.GroupCount++;
                 target.InstanceCount += group.AccountingInstanceCount;
             }
 
             if (cache != null) cache.TrimTo(safeGroups.Keys);
 
-            result.CategoryTotalBytes = result.WindowsSystem.PrivateBytes
-                + result.MicrosoftApplications.PrivateBytes
-                + result.ThirdPartyApplications.PrivateBytes
-                + result.Unclassified.PrivateBytes;
+            result.CategoryTotalBytes = MeasurementIntegrity.Add(MeasurementIntegrity.Add(result.WindowsSystem.PrivateBytes,result.MicrosoftApplications.PrivateBytes),MeasurementIntegrity.Add(result.ThirdPartyApplications.PrivateBytes,result.Unclassified.PrivateBytes));
 
             result.ProcessReconciliationDifferenceBytes = Difference(result.CategoryTotalBytes, result.ProcessPrivateTotalBytes);
             result.ProcessReconciliationMismatch = result.ProcessReconciliationDifferenceBytes > MismatchToleranceBytes;
 
-            result.FullLiveBreakdownBytes = result.CategoryTotalBytes + result.WindowsKernelBytes + result.WindowsSystemSharedBytes;
+            result.FullLiveBreakdownBytes = MeasurementIntegrity.Add(result.CategoryTotalBytes,MeasurementIntegrity.Add(result.WindowsKernelBytes,result.WindowsSystemSharedBytes));
             result.TotalLiveReconciliationDifferenceBytes = Difference(result.FullLiveBreakdownBytes, result.AccountingLiveBytes);
             result.TotalLiveReconciliationMismatch = result.TotalLiveReconciliationDifferenceBytes > MismatchToleranceBytes;
             return result;
